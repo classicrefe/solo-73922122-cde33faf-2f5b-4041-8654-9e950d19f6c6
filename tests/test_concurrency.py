@@ -125,3 +125,47 @@ def test_exception_mid_transaction_rolls_back_locks(tmp_db):
     locked = c.execute("SELECT locked FROM pieces WHERE id=1").fetchone()["locked"]
     assert locked == 0  # the earlier UPDATE never committed
     c.close()
+
+
+def test_concurrent_duplicate_reports_insert_once(tmp_db):
+    """Two offline queues replaying the same report_id cannot double-account."""
+    conn = db.connect(tmp_db)
+    _seed(conn)
+    conn.close()
+
+    inserted = {"count": 0}
+    reported = {"count": 0}
+    guard = threading.Lock()
+
+    def submit(report_id):
+        c = db.connect(tmp_db)
+        try:
+            with db.write_transaction(c):
+                existing = c.execute(
+                    "SELECT 1 FROM checkin_reports WHERE report_id = ?", (report_id,)
+                ).fetchone()
+                if existing:
+                    with guard:
+                        reported["count"] += 1
+                    return
+                c.execute(
+                    "INSERT INTO checkin_reports(report_id, plan_id, firing_id, piece_id, layer)"
+                    " VALUES (?, 1, 1, 1, 'lower')",
+                    (report_id,),
+                )
+                with guard:
+                    inserted["count"] += 1
+        finally:
+            c.close()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(submit, ["same-report"] * 6))
+
+    assert inserted["count"] == 1
+    assert reported["count"] == 5
+    c = db.connect(tmp_db)
+    rows = c.execute(
+        "SELECT COUNT(*) AS n FROM checkin_reports WHERE report_id = 'same-report'"
+    ).fetchone()["n"]
+    assert rows == 1
+    c.close()

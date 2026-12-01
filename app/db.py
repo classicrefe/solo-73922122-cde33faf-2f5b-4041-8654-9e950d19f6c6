@@ -57,6 +57,40 @@ CREATE TABLE IF NOT EXISTS plans (
     created_at       TEXT    NOT NULL DEFAULT (datetime('now')),
     confirmed_at     TEXT
 );
+
+-- Unload check-in: every submitted layer report.  ``report_id`` is the
+-- client-generated idempotency key; a re-sent report inserts nothing.
+CREATE TABLE IF NOT EXISTS checkin_reports (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    report_id    TEXT    NOT NULL UNIQUE,
+    plan_id      INTEGER NOT NULL,
+    firing_id    INTEGER NOT NULL,
+    piece_id     INTEGER NOT NULL,
+    layer        TEXT    NOT NULL CHECK (layer IN ('lower', 'upper')),
+    operator     TEXT,
+    reported_at  TEXT,
+    created_at   TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_checkin_reports_firing_piece
+    ON checkin_reports(firing_id, piece_id, id);
+
+-- A kiln worker's authoritative actual layer for one piece.  At most one
+-- resolution per (firing, piece); ``report_cutoff_seq`` remembers which
+-- reports had already been received so later ones can be told apart.
+CREATE TABLE IF NOT EXISTS checkin_resolutions (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    resolution_id      TEXT    UNIQUE,
+    plan_id            INTEGER NOT NULL,
+    firing_id          INTEGER NOT NULL,
+    piece_id           INTEGER NOT NULL,
+    confirmed_layer    TEXT    NOT NULL CHECK (confirmed_layer IN ('lower', 'upper')),
+    report_cutoff_seq  INTEGER NOT NULL DEFAULT 0,
+    operator           TEXT,
+    note               TEXT,
+    created_at         TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (firing_id, piece_id)
+);
 """
 
 
@@ -83,7 +117,7 @@ def init_db(path: str | None = None) -> None:
         conn.executescript(SCHEMA)
         conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('revision', '0')")
         conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '1')"
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '2')"
         )
     finally:
         conn.close()

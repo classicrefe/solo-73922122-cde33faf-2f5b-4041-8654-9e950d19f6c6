@@ -84,6 +84,52 @@
     <div class="card-head"><h2>已确认并锁定</h2></div>
     <div id="locked-list"></div>
   </section>
+
+  <section class="card checkin-card" id="checkin-card" hidden>
+    <div class="card-head">
+      <h2>卸窑点收</h2>
+      <div class="form-actions checkin-tools">
+        <span id="checkin-net" class="net-badge">–</span>
+        <button id="checkin-sync-btn" type="button" class="primary" hidden>补传待传项</button>
+        <button id="checkin-refresh-btn" type="button" class="ghost" type="button">刷新点收</button>
+      </div>
+    </div>
+    <p class="hint">两个人分头取上下层：按锁定清单逐件登记实取层。断网时照常登记，联网后按录入顺序补传；同一笔报告重发只入账一次。</p>
+
+    <div class="checkin-top">
+      <div class="checkin-picker">
+        <label>已确认炉次
+          <select id="checkin-plan-select"></select>
+        </label>
+        <label>点收人<input id="checkin-operator" maxlength="40" placeholder="如：阿明（取上层）"></label>
+      </div>
+      <div id="checkin-queue" class="queue-box" hidden>
+        <div class="queue-head">
+          <b>待传项 <span id="queue-count">0</span></b>
+          <span class="muted" id="queue-note"></span>
+        </div>
+        <ul id="queue-list"></ul>
+      </div>
+    </div>
+
+    <div id="checkin-summary" class="stats checkin-summary"></div>
+    <div id="checkin-output"></div>
+
+    <div class="issue-lists">
+      <div class="issue-block">
+        <h3>未点收</h3>
+        <ul id="issue-unchecked"><li class="muted">无</li></ul>
+      </div>
+      <div class="issue-block">
+        <h3>与排单层位不符</h3>
+        <ul id="issue-mismatch"><li class="muted">无</li></ul>
+      </div>
+      <div class="issue-block">
+        <h3>待核对</h3>
+        <ul id="issue-pending"><li class="muted">无</li></ul>
+      </div>
+    </div>
+  </section>
 </main>
 
 <script src="/static/app.js"></script>

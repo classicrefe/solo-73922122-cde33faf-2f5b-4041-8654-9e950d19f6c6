@@ -6,14 +6,14 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import db
+from . import checkin, db
 from .planner import Firing, Piece, build_plan
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -73,6 +73,41 @@ class FiringMutation(FiringIn, ExpectedRevision):
 
 class ConfirmIn(BaseModel):
     expected_revision: Annotated[int, Field(ge=0)]
+
+
+class CheckinReportIn(BaseModel):
+    """One piece actually taken by an operator during unload.
+
+    ``report_id`` is generated on the client so that an offline queue can be
+    re-sent without double-accounting.  ``reported_at`` is the local time the
+    report was made; the server records its own receive time separately.
+    """
+
+    report_id: str = Field(min_length=1, max_length=64)
+    firing_id: Annotated[int, Field(ge=1)]
+    piece_id: Annotated[int, Field(ge=1)]
+    layer: Literal["lower", "upper"]
+    operator: str | None = Field(default=None, max_length=40)
+    reported_at: str | None = Field(default=None, max_length=40)
+
+    @field_validator("operator")
+    @classmethod
+    def _strip_operator(cls, value: str | None) -> str | None:
+        value = (value or "").strip()
+        return value or None
+
+
+class CheckinReportBatch(BaseModel):
+    reports: Annotated[list[CheckinReportIn], Field(min_length=1, max_length=200)]
+
+
+class CheckinResolveIn(BaseModel):
+    firing_id: Annotated[int, Field(ge=1)]
+    piece_id: Annotated[int, Field(ge=1)]
+    layer: Literal["lower", "upper"]
+    resolution_id: str | None = Field(default=None, max_length=64)
+    operator: str | None = Field(default=None, max_length=40)
+    note: str | None = Field(default=None, max_length=200)
 
 
 # --------------------------------------------------------------------------
@@ -531,6 +566,199 @@ def confirm_plan(
         "locked_pieces": piece_ids,
         "locked_firings": firing_ids,
     }
+
+
+# --------------------------------------------------------------------------
+# Check-in (点收)
+# --------------------------------------------------------------------------
+@app.get("/api/checkin")
+def checkin_overview(conn: sqlite3.Connection = Depends(get_conn)):
+    """All confirmed plans with their derived check-in state.
+
+    Safe to poll while reports are queued offline: it never writes.
+    """
+    plans = checkin.all_confirmed_status(conn)
+    return {
+        "plans": plans,
+        "summary": {
+            "confirmed_plans": len(plans),
+            "complete_plans": sum(1 for p in plans if p["summary"]["complete"]),
+            "pending_plans": sum(
+                1
+                for p in plans
+                if not p["summary"]["complete"]
+                or p["summary"]["pending_review"]
+            ),
+        },
+    }
+
+
+@app.get("/api/checkin/{plan_id}")
+def checkin_plan(plan_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+    row = checkin.confirmed_plan(conn, plan_id)
+    if row is None:
+        raise ApiError(404, "plan_missing", "没有这个已确认的排单")
+    return checkin.plan_checkin_status(conn, row)
+
+
+def _insert_reports(
+    tx: sqlite3.Connection, plan_id: int, reports: list[CheckinReportIn]
+) -> tuple[list[str], list[str], list[dict[str, str]]]:
+    """Insert reports idempotently.
+
+    Returns ``(new report_ids, duplicate report_ids, rejected)``.  A report
+    that is not part of this plan is rejected individually so that one bad
+    entry can never wedge an offline queue; everything valid still lands in
+    the same transaction.
+    """
+    plan = checkin.confirmed_plan(tx, plan_id)
+    if plan is None:
+        raise ApiError(404, "plan_missing", "排单不存在或尚未确认，不能点收")
+    inserted: list[str] = []
+    duplicates: list[str] = []
+    rejected: list[dict[str, str]] = []
+    for report in reports:
+        entry = checkin.scheduled_entry(plan, report.firing_id, report.piece_id)
+        if entry is None:
+            rejected.append(
+                {
+                    "report_id": report.report_id,
+                    "reason": f"作品 {report.piece_id} 不在该炉次的已确认排单里",
+                }
+            )
+            continue
+        existing = tx.execute(
+            "SELECT 1 FROM checkin_reports WHERE report_id = ?",
+            (report.report_id,),
+        ).fetchone()
+        if existing is not None:
+            duplicates.append(report.report_id)
+            continue
+        tx.execute(
+            """INSERT INTO checkin_reports(
+                   report_id, plan_id, firing_id, piece_id, layer, operator, reported_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                report.report_id,
+                plan_id,
+                report.firing_id,
+                report.piece_id,
+                report.layer,
+                report.operator,
+                report.reported_at,
+            ),
+        )
+        inserted.append(report.report_id)
+    return inserted, duplicates, rejected
+
+
+@app.post("/api/checkin/{plan_id}/reports")
+def submit_checkin_reports(
+    plan_id: int, body: CheckinReportBatch, conn: sqlite3.Connection = Depends(get_conn)
+):
+    """Record reports; re-sent report ids are acknowledged but not stored twice."""
+    with db.write_transaction(conn) as tx:
+        inserted, duplicates, rejected = _insert_reports(tx, plan_id, body.reports)
+        status = checkin.plan_checkin_status(tx, checkin.confirmed_plan(tx, plan_id))
+    # Accounted results are persisted server-side, so a refresh can reload them.
+    return {
+        "inserted": inserted,
+        "duplicates": duplicates,
+        "rejected": rejected,
+        "checkin": status,
+    }
+
+
+@app.get("/api/checkin/{plan_id}/pending")
+def checkin_pending(plan_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+    """Explicit list of pieces awaiting a decision (dedupe against local queue)."""
+    row = checkin.confirmed_plan(conn, plan_id)
+    if row is None:
+        raise ApiError(404, "plan_missing", "没有这个已确认的排单")
+    status = checkin.plan_checkin_status(conn, row)
+    return {
+        "plan_id": plan_id,
+        "pending_review": status["summary"]["pending_review"],
+        "unchecked": status["summary"]["unchecked"],
+    }
+
+
+@app.post("/api/checkin/{plan_id}/resolve")
+def resolve_checkin_layer(
+    plan_id: int, body: CheckinResolveIn, conn: sqlite3.Connection = Depends(get_conn)
+):
+    """Kiln worker confirms the actual layer for one piece.
+
+    The resolution remembers which reports had already been received, so a
+    re-sent report (higher sequence) can never re-open a pending review;
+    already-accounted reports that disagree stay flagged for manual review.
+    """
+    with db.write_transaction(conn) as tx:
+        plan = checkin.confirmed_plan(tx, plan_id)
+        if plan is None:
+            raise ApiError(404, "plan_missing", "排单不存在或尚未确认")
+        entry = checkin.scheduled_entry(plan, body.firing_id, body.piece_id)
+        if entry is None:
+            raise ApiError(
+                409,
+                "not_scheduled",
+                f"作品 {body.piece_id} 不在该炉次的已确认排单里",
+            )
+        previous = tx.execute(
+            "SELECT * FROM checkin_resolutions WHERE firing_id = ? AND piece_id = ?",
+            (body.firing_id, body.piece_id),
+        ).fetchone()
+        if previous is not None and previous["confirmed_layer"] != body.layer:
+            raise ApiError(
+                409,
+                "layer_already_resolved",
+                f"这件作品的实取层已核定为"
+                f"{checkin.LAYER_LABELS[previous['confirmed_layer']]}，不能改判",
+            )
+        has_report = tx.execute(
+            "SELECT 1 FROM checkin_reports WHERE firing_id = ? AND piece_id = ?",
+            (body.firing_id, body.piece_id),
+        ).fetchone()
+        if has_report is None:
+            raise ApiError(409, "no_reports", "这件作品还没有点收记录，不能核定实取层")
+        if body.resolution_id and tx.execute(
+            "SELECT 1 FROM checkin_resolutions WHERE resolution_id = ?",
+            (body.resolution_id,),
+        ).fetchone():
+            # Idempotent resolve retry (e.g. offline queue replay).
+            status = checkin.plan_checkin_status(tx, plan)
+            return {"duplicate": True, "checkin": status}
+        cutoff = tx.execute(
+            "SELECT COALESCE(MAX(id), 0) AS m FROM checkin_reports"
+        ).fetchone()["m"]
+        if previous is None:
+            tx.execute(
+                """INSERT INTO checkin_resolutions(
+                       resolution_id, plan_id, firing_id, piece_id, confirmed_layer,
+                       report_cutoff_seq, operator, note)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    body.resolution_id,
+                    plan_id,
+                    body.firing_id,
+                    body.piece_id,
+                    body.layer,
+                    cutoff,
+                    (body.operator or "").strip() or None,
+                    (body.note or "").strip() or None,
+                ),
+            )
+        else:
+            # Same layer confirmation again: only refresh metadata.
+            tx.execute(
+                """UPDATE checkin_resolutions
+                   SET operator = COALESCE(?, operator), note = COALESCE(?, note)
+                   WHERE id = ?""",
+                ((body.operator or "").strip() or None,
+                 (body.note or "").strip() or None, previous["id"]),
+            )
+        status = checkin.plan_checkin_status(tx, plan)
+    return {"duplicate": False, "checkin": status}
 
 
 # --------------------------------------------------------------------------
